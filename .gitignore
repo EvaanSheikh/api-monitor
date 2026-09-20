@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Environment variables
+.env
+
+# Django
+*.log
+db.sqlite3
+db.sqlite3-journal
+media/
+staticfiles/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+# Celery runtime files
+celerybeat-schedule*
+ 
+# Python packaging artifacts
+*.egg-info/
+
+# npm cache/logs
+.npm-cache/
+npm-debug.log*
+# Node.js
+node_modules/
+.next/
+out/
