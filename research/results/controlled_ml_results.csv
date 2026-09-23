@@ -1,0 +1,5 @@
+samples,accuracy,precision,recall,f1,true_negative,false_positive,false_negative,true_positive,roc_auc,model,split
+9,0.2222222222222222,0.2222222222222222,1.0,0.36363636363636365,0,7,0,2,0.9285714285714286,LogisticRegression,validation
+9,0.4444444444444444,0.4444444444444444,1.0,0.6153846153846154,0,5,0,4,0.0,LogisticRegression,test
+9,0.2222222222222222,0.0,0.0,0.0,2,5,2,0,0.035714285714285726,RandomForest,validation
+9,0.5555555555555556,0.5,0.75,0.6,2,3,1,3,0.45,RandomForest,test
