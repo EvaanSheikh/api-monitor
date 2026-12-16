@@ -1,6 +1,7 @@
 # Python
 __pycache__/
 *.py[cod]
+*.tsbuildinfo
 *.pyo
 
 # Virtual environments

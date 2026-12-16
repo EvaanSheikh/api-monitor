@@ -8,10 +8,14 @@ import httpx
 from httpx._config import create_ssl_context
 from httpx._transports.default import AsyncResponseStream, map_httpcore_exceptions
 
+from app.execution.destination import canonicalize_hostname
+
 
 class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     def __init__(self, pinned_hosts: dict[str, str]) -> None:
-        self._pinned_hosts = pinned_hosts
+        self._pinned_hosts = {
+            canonicalize_hostname(host): address for host, address in pinned_hosts.items()
+        }
         self._backend = httpcore.AnyIOBackend()
 
     async def connect_tcp(
@@ -22,7 +26,7 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        address = self._pinned_hosts.get(host.lower())
+        address = self._pinned_hosts.get(canonicalize_hostname(host))
         if address is None:
             raise httpcore.ConnectError("Connection attempted without destination validation")
         return await self._backend.connect_tcp(
@@ -59,12 +63,16 @@ class PinnedAsyncTransport(httpx.AsyncBaseTransport):
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        assert isinstance(request.stream, httpx.AsyncByteStream)
+        if not isinstance(request.stream, httpx.AsyncByteStream):
+            raise TypeError(
+                "PinnedAsyncTransport requires an httpx.AsyncByteStream request stream"
+            )
+        canonical_host = canonicalize_hostname(request.url.raw_host.decode("ascii")).encode("ascii")
         core_request = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
                 scheme=request.url.raw_scheme,
-                host=request.url.raw_host,
+                host=canonical_host,
                 port=request.url.port,
                 target=request.url.raw_path,
             ),

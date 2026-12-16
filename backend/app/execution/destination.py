@@ -16,6 +16,11 @@ class ValidatedDestination:
     address: str
 
 
+def canonicalize_hostname(hostname: str) -> str:
+    """Normalize FQDN casing and trailing DNS root dot consistently."""
+    return hostname.rstrip(".").lower()
+
+
 def validate_destination(url: str) -> ValidatedDestination:
     """Resolve and validate one destination before a connection is made.
 
@@ -36,7 +41,9 @@ def validate_destination(url: str) -> ValidatedDestination:
     if not 1 <= port <= 65535:
         raise DestinationValidationError("Destination port is invalid")
 
-    hostname = parsed.hostname.rstrip(".").lower()
+    hostname = canonicalize_hostname(parsed.hostname)
+    if not hostname:
+        raise DestinationValidationError("Destination hostname is required")
     try:
         literal = ipaddress.ip_address(hostname)
         addresses = [str(literal)]

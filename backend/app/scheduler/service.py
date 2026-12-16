@@ -34,10 +34,27 @@ def claim_due_monitors(db: Session, *, scheduler_id: str, limit: int = 100) -> l
         scheduled_at = monitor.next_check_at
         if scheduled_at is None:
             continue
+
+        lease_token = f"lease-{uuid.uuid4().hex}"
         monitor.lease_owner = scheduler_id
         monitor.lease_expires_at = lease_until
-        monitor.next_check_at = scheduled_at + timedelta(seconds=monitor.interval_seconds)
-        execution = Execution(monitor_id=monitor.id, scheduled_at=scheduled_at, status="QUEUED")
+        monitor.lease_token = lease_token
+
+        # Advance provisionally so an expired lease cannot repeatedly
+        # claim the same scheduled timestamp, while ensuring we do not fall
+        # into a backlog catchup avalanche if the scheduler was delayed.
+        monitor.next_check_at = max(now, scheduled_at) + timedelta(
+            seconds=max(10, monitor.interval_seconds)
+        )
+
+        execution = Execution(
+            monitor_id=monitor.id,
+            scheduled_at=scheduled_at,
+            status="QUEUED",
+            config_version=monitor.config_version,
+            lifecycle_version=monitor.lifecycle_version,
+            lease_token=lease_token,
+        )
         db.add(execution)
         executions.append(execution)
     db.flush()
