@@ -3,7 +3,8 @@ import uuid
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import select
 
-from app.api.v1.deps import CurrentUser, DbSession, require_workspace_member
+from app.adaptive.health import NON_ENDPOINT_FAILURE_CODES
+from app.api.v1.deps import READ_ROLES, CurrentUser, DbSession, require_workspace_member
 from app.models.monitor import Execution, Monitor
 from app.schemas.execution import ExecutionResponse
 
@@ -27,6 +28,7 @@ def latest_execution(
         db,
         workspace_id,
         user,
+        required_roles=READ_ROLES,
     )
 
     monitor = db.scalar(
@@ -46,10 +48,18 @@ def latest_execution(
         select(Execution)
         .where(
             Execution.monitor_id == monitor.id,
-            Execution.status != "QUEUED",
+            Execution.config_version == monitor.config_version,
+            Execution.lifecycle_version == monitor.lifecycle_version,
+            # Exclude incomplete executions and non-endpoint outcomes so /latest
+            # returns the most recent completed customer endpoint probe observation.
+            Execution.status.in_(["SUCCEEDED", "FAILED"]),
+            (Execution.failure_code.is_(None))
+            | (Execution.failure_code.notin_(NON_ENDPOINT_FAILURE_CODES)),
         )
         .order_by(
-            Execution.completed_at.desc()
+            # nulls_last() ensures that any row with a NULL completed_at sorts after
+            # all completed rows rather than floating to the top (PostgreSQL default).
+            Execution.completed_at.desc().nulls_last()
         )
         .limit(1)
     )
@@ -78,6 +88,7 @@ def list_executions(
         db,
         workspace_id,
         user,
+        required_roles=READ_ROLES,
     )
 
     monitor = db.scalar(

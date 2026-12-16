@@ -1,2740 +1,727 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { AuthScreen } from "./components/AuthModal";
+import { DeleteMonitorModal } from "./components/DeleteMonitorModal";
+import { IncidentsView } from "./components/IncidentsView";
+import { MonitorDetailsModal } from "./components/MonitorDetailsModal";
+import { MonitorFormModal } from "./components/MonitorFormModal";
+import { MonitorsView } from "./components/MonitorsView";
+import {
+  AnalyticsView,
+  OverviewView,
+} from "./components/OverviewAndAnalyticsView";
+import {
+  ApiError,
+  clearCsrfToken,
+  createMonitor,
+  deleteMonitor,
+  fetchAllMonitors,
+  fetchIncidents,
+  fetchCsrfToken,
+  fetchMe,
+  fetchWorkspaceAnalytics,
+  fetchWorkspaces,
+  isAbortError,
+  logout,
+  pauseMonitor,
+  resumeMonitor,
+  updateMonitor,
+} from "./lib/api";
+import type {
+  ExecutionResponse,
+  IncidentResponse,
+  MonitorPayload,
+  MonitorResponse,
+  NavTab,
+  UserMeResponse,
+  WorkspaceAnalyticsResponse,
+  WorkspaceResponse,
+} from "./lib/types";
 
-const API_URL =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
+const WORKSPACE_STORAGE_KEY = "pulsewatch_workspace_id";
+const POLL_INTERVAL_MS = 15_000;
 
-const API_V1_URL = `${API_URL}/api/v1`;
+export default function DashboardPage() {
+  const [authReady, setAuthReady] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [user, setUser] = useState<UserMeResponse | null>(null);
 
-type Status = "Operational" | "Down" | "Paused";
+  const [workspaces, setWorkspaces] = useState<WorkspaceResponse[]>([]);
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
 
-type ApiMonitor = {
-  id: string;
-  workspace_id: string;
-  name: string;
-  url: string;
-  method: string;
-  interval_seconds: number;
-  timeout_seconds: number;
-  expected_status_code: number;
-  is_active: boolean;
-  next_check_at: string | null;
-};
+  const [activeTab, setActiveTab] = useState<NavTab>("overview");
+  const [monitors, setMonitors] = useState<MonitorResponse[]>([]);
+  const [incidents, setIncidents] = useState<IncidentResponse[]>([]);
+  const [analytics, setAnalytics] = useState<WorkspaceAnalyticsResponse | null>(
+    null,
+  );
+  const [latestExecutions, setLatestExecutions] = useState<
+    Record<string, ExecutionResponse | null | undefined>
+  >({});
 
-type Workspace = {
-  id: string;
-  name: string;
-};
+  const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [lifecycleBusyId, setLifecycleBusyId] = useState<string | null>(null);
 
-type Monitor = ApiMonitor & {
-  status: Status;
-  responseTime: number | null;
-  uptime: number | null;
-  lastCheck: string;
+  const [createOpen, setCreateOpen] = useState(false);
+  const [editingMonitor, setEditingMonitor] = useState<MonitorResponse | null>(
+    null,
+  );
+  const [deletingMonitor, setDeletingMonitor] =
+    useState<MonitorResponse | null>(null);
+  const [detailsMonitorId, setDetailsMonitorId] = useState<string | null>(null);
 
-  latestStatus?: string;
-  latestStatusCode?: number | null;
-  latestResponseTime?: number | null;
-  latestCompletedAt?: string | null;
-  nextCheckAt?: string | null;
-};
+  const syncControllerRef = useRef<AbortController | null>(null);
+  const syncEpochRef = useRef(0);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-type AuthMode = "login" | "register";
-
-type TelemetryPoint = {
-  timestamp: string;
-  responseTime: number;
-  status: string;
-  statusCode: number | null;
-};
-
-type MonitorEditData = {
-  name: string;
-  url: string;
-  method: string;
-  interval_seconds: number;
-  timeout_seconds: number;
-  expected_status_code: number;
-};
-
-export default function Dashboard() {
-  const [token, setToken] = useState<string | null>(null);
-  const [workspace, setWorkspace] = useState<Workspace | null>(null);
-  const [monitors, setMonitors] = useState<Monitor[]>([]);
-  const [telemetryHistory, setTelemetryHistory] =
-    useState<Record<string, TelemetryPoint[]>>({});
-
-  const [loading, setLoading] = useState(true);
-  const [authOpen, setAuthOpen] = useState(false);
-  const [modalOpen, setModalOpen] = useState(false);
-
-  const [page, setPage] = useState<
-    "overview" | "monitors" | "incidents" | "analytics"
-  >("overview");
-
-  const [backendOnline, setBackendOnline] = useState(false);
-
-  useEffect(() => {
-    const savedToken = localStorage.getItem("pulsewatch_token");
-
-    if (savedToken) {
-      setToken(savedToken);
-    } else {
-      setLoading(false);
-      setAuthOpen(true);
+  const clearSession = useCallback((notice?: string) => {
+    syncControllerRef.current?.abort();
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
     }
+    clearCsrfToken();
+    try {
+      localStorage.removeItem(WORKSPACE_STORAGE_KEY);
+    } catch {
+      // Ignore storage access restrictions
+    }
+    setAuthenticated(false);
+    setUser(null);
+    setWorkspaces([]);
+    setWorkspaceId(null);
+    setMonitors([]);
+    setIncidents([]);
+    setAnalytics(null);
+    setLatestExecutions({});
+    setDetailsMonitorId(null);
+    setEditingMonitor(null);
+    setDeletingMonitor(null);
+    setCreateOpen(false);
+    setLastSyncedAt(null);
+    setLoadError(null);
+    if (notice) setSessionNotice(notice);
   }, []);
 
-  useEffect(() => {
-    if (!token) return;
-
-    loadWorkspace(token);
-  }, [token]);
-
-  /*
-   * Refresh latest execution telemetry.
-   */
-  useEffect(() => {
-    if (!token || !workspace || monitors.length === 0) return;
-
-    const workspaceId = workspace.id;
-
-    async function refreshTelemetry() {
+  const hydrateSession = useCallback(
+    async (options: { signal?: AbortSignal; noticeOnUnauth?: boolean } = {}) => {
+      const { signal, noticeOnUnauth = false } = options;
       try {
-        const results = await Promise.all(
-          monitors.map(async (monitor) => {
-            try {
-              const response = await fetch(
-                `${API_V1_URL}/workspaces/${workspaceId}/monitors/${monitor.id}/executions/latest`,
-                {
-                  headers: {
-                    Authorization: `Bearer ${token}`,
-                  },
-                  cache: "no-store",
-                }
-              );
+        await fetchCsrfToken(signal);
+        const [me, wsList] = await Promise.all([
+          fetchMe(null, signal),
+          fetchWorkspaces(null, signal),
+        ]);
+        if (signal?.aborted) return;
 
-              if (!response.ok) {
-                return null;
-              }
+        setAuthenticated(true);
+        setUser(me);
+        setWorkspaces(wsList);
+        setSessionNotice(null);
 
-              const execution = await response.json();
-
-              if (!execution) {
-                return null;
-              }
-
-              return {
-                monitorId: monitor.id,
-                execution,
-              };
-            } catch {
-              return null;
-            }
-          })
-        );
-
-        const historyUpdates: Record<string, TelemetryPoint> = {};
-
-        const updatedMonitors = monitors.map((monitor) => {
-          const result = results.find(
-            (item) => item?.monitorId === monitor.id
+        let preferredWsId: string | null = null;
+        try {
+          preferredWsId = localStorage.getItem(WORKSPACE_STORAGE_KEY);
+        } catch {
+          preferredWsId = null;
+        }
+        const matchedWs =
+          wsList.find((w) => w.id === preferredWsId) ?? wsList[0] ?? null;
+        setWorkspaceId(matchedWs ? matchedWs.id : null);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (err instanceof ApiError && err.isAuthError) {
+          clearSession(
+            noticeOnUnauth
+              ? "Your session expired. Sign in again to continue."
+              : undefined,
           );
-
-          if (!result) {
-            return monitor;
-          }
-
-          const execution = result.execution;
-
-          /*
-           * Ignore executions that have not completed yet.
-           */
-          if (
-            execution.status === "QUEUED" ||
-            execution.status === "PENDING"
-          ) {
-            return monitor;
-          }
-
-          const responseTime =
-            typeof execution.response_time_ms === "number"
-              ? execution.response_time_ms
-              : null;
-
-          if (
-            responseTime !== null &&
-            execution.completed_at
-          ) {
-            historyUpdates[monitor.id] = {
-              timestamp: execution.completed_at,
-              responseTime,
-              status: execution.status,
-              statusCode: execution.status_code ?? null,
-            };
-          }
-
-          return {
-            ...monitor,
-
-            status:
-              execution.status === "SUCCEEDED"
-                ? "Operational"
-                : execution.status === "FAILED"
-                  ? "Down"
-                  : monitor.status,
-
-            latestStatus: execution.status,
-
-            latestStatusCode:
-              execution.status_code ?? null,
-
-            latestResponseTime:
-              responseTime,
-
-            latestCompletedAt:
-              execution.completed_at ?? null,
-
-            responseTime,
-
-            lastCheck: execution.completed_at
-              ? new Date(
-                  execution.completed_at
-                ).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })
-              : monitor.lastCheck,
-          };
-        });
-
-        setMonitors(updatedMonitors);
-
-        /*
-         * Keep unique execution observations.
-         */
-        setTelemetryHistory((current) => {
-          const next = {
-            ...current,
-          };
-
-          for (const [monitorId, point] of Object.entries(
-            historyUpdates
-          )) {
-            const existing = next[monitorId] ?? [];
-
-            const alreadyExists = existing.some(
-              (item) =>
-                item.timestamp === point.timestamp &&
-                item.status === point.status &&
-                item.responseTime === point.responseTime
-            );
-
-            if (!alreadyExists) {
-              next[monitorId] = [
-                ...existing,
-                point,
-              ].slice(-100);
-            }
-          }
-
-          return next;
-        });
-      } catch (error) {
-        console.error(
-          "Telemetry refresh failed:",
-          error
-        );
+        } else {
+          setLoadError(
+            err instanceof Error
+              ? err.message
+              : "Failed to initialize authenticated session.",
+          );
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setAuthReady(true);
+        }
       }
+    },
+    [clearSession],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function bootstrap() {
+      await Promise.resolve();
+      if (controller.signal.aborted) return;
+      await hydrateSession({ signal: controller.signal, noticeOnUnauth: false });
     }
 
-    refreshTelemetry();
+    void bootstrap();
+    return () => controller.abort();
+  }, [hydrateSession]);
 
-    const intervalId = setInterval(
-      refreshTelemetry,
-      5000
-    );
+  const syncWorkspaceData = useCallback(
+    async (options: { initial?: boolean } = {}) => {
+      if (!authenticated || !workspaceId) return;
+
+      syncControllerRef.current?.abort();
+      const controller = new AbortController();
+      syncControllerRef.current = controller;
+      const epoch = ++syncEpochRef.current;
+
+      if (options.initial) {
+        setLoading(true);
+      } else {
+        setRefreshing(true);
+      }
+      setLoadError(null);
+
+      try {
+        const [monitorList, incidentList, summary] = await Promise.all([
+          fetchAllMonitors(null, workspaceId, { signal: controller.signal }),
+          fetchIncidents(null, workspaceId, { limit: 100 }, controller.signal),
+          fetchWorkspaceAnalytics(null, workspaceId, controller.signal),
+        ]);
+
+        if (controller.signal.aborted || epoch !== syncEpochRef.current) return;
+
+        const latestMap: Record<string, ExecutionResponse | null> = {};
+        for (const m of monitorList) {
+          latestMap[m.id] = m.latest_execution ?? null;
+        }
+
+        setMonitors(monitorList);
+        setIncidents(incidentList);
+        setAnalytics(summary);
+        setLatestExecutions(latestMap);
+        setLastSyncedAt(new Date().toISOString());
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (err instanceof ApiError && err.isAuthError) {
+          clearSession("Your session expired or was revoked. Please sign in.");
+          return;
+        }
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : "Failed to refresh workspace monitoring data.",
+        );
+      } finally {
+        if (!controller.signal.aborted && epoch === syncEpochRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [authenticated, workspaceId, clearSession],
+  );
+
+  useEffect(() => {
+    if (!authenticated || !workspaceId) return;
+
+    let cancelled = false;
+    async function loop(isFirst: boolean) {
+      await syncWorkspaceData({ initial: isFirst });
+      if (cancelled) return;
+      pollTimerRef.current = setTimeout(() => {
+        void loop(false);
+      }, POLL_INTERVAL_MS);
+    }
+
+    void loop(true);
 
     return () => {
-      clearInterval(intervalId);
+      cancelled = true;
+      syncControllerRef.current?.abort();
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
     };
-  }, [token, workspace, monitors.length]);
+  }, [authenticated, workspaceId, syncWorkspaceData]);
 
-  async function loadWorkspace(accessToken: string) {
+  async function handleAuthSuccess() {
+    setAuthReady(false);
+    await hydrateSession({ noticeOnUnauth: true });
+  }
+
+  async function handleSignOut() {
+    setActionError(null);
     try {
-      setLoading(true);
-
-      const response = await fetch(
-        `${API_V1_URL}/workspaces`,
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-          },
-          cache: "no-store",
-        }
-      );
-
-      if (response.status === 401) {
-        logout();
+      await logout();
+      clearSession("Signed out successfully.");
+    } catch (err) {
+      if (err instanceof ApiError && err.isAuthError) {
+        clearSession("Signed out.");
         return;
       }
-
-      if (!response.ok) {
-        throw new Error("Unable to load workspace.");
-      }
-
-      const workspaces =
-        (await response.json()) as Workspace[];
-
-      if (!workspaces.length) {
-        throw new Error("No workspace found.");
-      }
-
-      const selectedWorkspace = workspaces[0];
-
-      setWorkspace(selectedWorkspace);
-
-      await loadMonitors(
-        accessToken,
-        selectedWorkspace.id
-      );
-
-      setBackendOnline(true);
-    } catch (error) {
-      console.error(error);
-      setBackendOnline(false);
-    } finally {
-      setLoading(false);
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Unable to revoke session on the server. Please retry sign out.";
+      setLoadError(message);
+      setActionError(message);
     }
   }
 
-  async function loadMonitors(
-    accessToken: string,
-    workspaceId: string
-  ) {
-    const response = await fetch(
-      `${API_V1_URL}/workspaces/${workspaceId}/monitors`,
-      {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-        cache: "no-store",
-      }
-    );
-
-    if (!response.ok) {
-      throw new Error("Unable to load monitors.");
-    }
-
-    const data = (await response.json()) as ApiMonitor[];
-
-    setMonitors(
-      data.map((monitor) => ({
-        ...monitor,
-
-        status: monitor.is_active
-          ? "Operational"
-          : "Paused",
-
-        responseTime: null,
-        uptime: null,
-
-        lastCheck: monitor.next_check_at
-          ? "Scheduled"
-          : "Not checked",
-      }))
-    );
-  }
-
-  async function createMonitor(data: {
-    name: string;
-    url: string;
-    interval: number;
-    method: "GET" | "HEAD";
-    timeout: number;
-    expectedStatus: number;
-  }) {
-    if (!token || !workspace) return;
-
-    const response = await fetch(
-      `${API_V1_URL}/workspaces/${workspace.id}/monitors`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-
-        body: JSON.stringify({
-          name: data.name,
-          url: data.url,
-          method: data.method,
-          interval_seconds: data.interval * 60,
-          timeout_seconds: data.timeout,
-          expected_status_code: data.expectedStatus,
-        }),
-      }
-    );
-
-    if (!response.ok) {
-      const error = await response.text();
-      console.error(error);
-      alert("Could not create monitor.");
-      return;
-    }
-
-    const created =
-      (await response.json()) as ApiMonitor;
-
-    setMonitors((current) => [
-      {
-        ...created,
-        status: "Operational",
-        responseTime: null,
-        uptime: null,
-        lastCheck: "Waiting for first check",
-      },
-      ...current,
-    ]);
-
-    setModalOpen(false);
-    setPage("monitors");
-  }
-
-  async function deleteMonitor(monitorId: string) {
-    if (!token || !workspace) return;
-
-    const monitor = monitors.find(
-      (item) => item.id === monitorId
-    );
-
-    if (!monitor) return;
-
-    const confirmed = window.confirm(
-      `Delete "${monitor.name}"? This will permanently remove the monitor and its monitoring history.`
-    );
-
-    if (!confirmed) return;
-
+  function handleSelectWorkspace(nextId: string) {
+    if (nextId === workspaceId) return;
     try {
-      const response = await fetch(
-        `${API_V1_URL}/workspaces/${workspace.id}/monitors/${monitorId}`,
-        {
-          method: "DELETE",
-
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error(
-          "Failed to delete monitor."
-        );
-      }
-
-      setMonitors((current) =>
-        current.filter(
-          (item) => item.id !== monitorId
-        )
-      );
-
-      setTelemetryHistory((current) => {
-        const next = { ...current };
-
-        delete next[monitorId];
-
-        return next;
-      });
-    } catch (error) {
-      console.error(error);
-      alert("Unable to delete monitor.");
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, nextId);
+    } catch {
+      // Ignore storage failure
     }
-  }
-
-  async function editMonitor(
-    monitorId: string,
-    data: MonitorEditData
-  ) {
-    if (!token || !workspace) return;
-
-    try {
-      const response = await fetch(
-        `${API_V1_URL}/workspaces/${workspace.id}/monitors/${monitorId}`,
-        {
-          method: "PUT",
-
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-
-          body: JSON.stringify(data),
-        }
-      );
-
-      if (!response.ok) {
-        const detail = await response.text();
-
-        throw new Error(
-          detail || "Failed to update monitor."
-        );
-      }
-
-      const updated =
-        (await response.json()) as ApiMonitor;
-
-      setMonitors((current) =>
-        current.map((item) =>
-          item.id === monitorId
-            ? {
-                ...item,
-                ...updated,
-                status: item.status,
-                responseTime:
-                  item.responseTime,
-                uptime: item.uptime,
-                lastCheck: item.lastCheck,
-              }
-            : item
-        )
-      );
-    } catch (error) {
-      console.error(error);
-      alert("Unable to update monitor.");
-    }
-  }
-
-  async function pauseMonitor(id: string) {
-    if (!token || !workspace) return;
-
-    const response = await fetch(
-      `${API_V1_URL}/workspaces/${workspace.id}/monitors/${id}/pause`,
-      {
-        method: "POST",
-
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      }
-    );
-
-    if (!response.ok) {
-      alert("Could not pause monitor.");
-      return;
-    }
-
-    const updated =
-      (await response.json()) as ApiMonitor;
-
-    setMonitors((current) =>
-      current.map((monitor) =>
-        monitor.id === id
-          ? {
-              ...monitor,
-              ...updated,
-              status: "Paused",
-              lastCheck: "Paused",
-            }
-          : monitor
-      )
-    );
-  }
-
-  function logout() {
-    localStorage.removeItem(
-      "pulsewatch_token"
-    );
-
-    setToken(null);
-    setWorkspace(null);
+    setDetailsMonitorId(null);
     setMonitors([]);
-    setAuthOpen(true);
+    setIncidents([]);
+    setAnalytics(null);
+    setLatestExecutions({});
+    setWorkspaceId(nextId);
   }
 
-  const activeMonitors = monitors.filter(
-    (monitor) => monitor.status !== "Paused"
-  );
-
-  const operational = monitors.filter(
-    (monitor) =>
-      monitor.status === "Operational"
-  );
-
-  const incidents = monitors.filter(
-    (monitor) =>
-      monitor.status === "Down"
-  );
-
-  const averageResponse = useMemo(() => {
-    const values = monitors
-      .map(
-        (monitor) =>
-          monitor.responseTime
-      )
-      .filter(
-        (value): value is number =>
-          value !== null
-      );
-
-    if (!values.length) return 0;
-
-    return Math.round(
-      values.reduce(
-        (a, b) => a + b,
-        0
-      ) / values.length
-    );
-  }, [monitors]);
-
-  const uptime = useMemo(() => {
-    const executions = Object.values(
-      telemetryHistory
-    ).flat();
-
-    if (!executions.length) {
-      return "—";
+  async function handleCreateMonitor(payload: MonitorPayload) {
+    if (!authenticated || !workspaceId) {
+      throw new Error("No active workspace selected.");
     }
+    const created = await createMonitor(null, workspaceId, payload);
+    setMonitors((prev) => [created, ...prev]);
+    void syncWorkspaceData();
+  }
 
-    const successful =
-      executions.filter(
-        (execution) =>
-          execution.status ===
-          "SUCCEEDED"
-      ).length;
+  async function handleEditMonitor(payload: MonitorPayload) {
+    if (!authenticated || !workspaceId || !editingMonitor) {
+      throw new Error("Missing active workspace or monitor target.");
+    }
+    const updated = await updateMonitor(
+      null,
+      workspaceId,
+      editingMonitor.id,
+      payload,
+    );
+    setMonitors((prev) =>
+      prev.map((m) => (m.id === updated.id ? updated : m)),
+    );
+    void syncWorkspaceData();
+  }
 
+  async function handleTogglePause(monitor: MonitorResponse) {
+    if (!authenticated || !workspaceId || lifecycleBusyId) return;
+    setActionError(null);
+    setLifecycleBusyId(monitor.id);
+    try {
+      const updated = monitor.is_active
+        ? await pauseMonitor(null, workspaceId, monitor.id)
+        : await resumeMonitor(null, workspaceId, monitor.id);
+      setMonitors((prev) =>
+        prev.map((m) => (m.id === updated.id ? updated : m)),
+      );
+      void syncWorkspaceData();
+    } catch (err) {
+      if (err instanceof ApiError && err.isAuthError) {
+        clearSession("Your session expired. Sign in again to continue.");
+        return;
+      }
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : `Failed to ${monitor.is_active ? "pause" : "resume"} monitor.`,
+      );
+    } finally {
+      setLifecycleBusyId(null);
+    }
+  }
+
+  async function handleDeleteMonitor(monitorId: string) {
+    if (!authenticated || !workspaceId) {
+      throw new Error("No active workspace selected.");
+    }
+    await deleteMonitor(null, workspaceId, monitorId);
+    setMonitors((prev) => prev.filter((m) => m.id !== monitorId));
+    setIncidents((prev) => prev.filter((inc) => inc.monitor_id !== monitorId));
+    if (detailsMonitorId === monitorId) {
+      setDetailsMonitorId(null);
+    }
+    void syncWorkspaceData();
+  }
+
+  const activeDetailsMonitor = useMemo(
+    () => monitors.find((m) => m.id === detailsMonitorId) ?? null,
+    [monitors, detailsMonitorId],
+  );
+
+  const openIncidentCount = useMemo(
+    () => incidents.filter((inc) => inc.is_active).length,
+    [incidents],
+  );
+
+  const currentWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === workspaceId) ?? null,
+    [workspaces, workspaceId],
+  );
+
+  useEffect(() => {
+    const labelMap: Record<NavTab, string> = {
+      overview: "Overview",
+      monitors: "Monitors",
+      incidents: "Incidents",
+      analytics: "Analytics",
+    };
+    document.title = authenticated
+      ? `${labelMap[activeTab]} | PulseWatch`
+      : "Sign in | PulseWatch";
+  }, [activeTab, authenticated]);
+
+  if (!authReady) {
     return (
-      (successful /
-        executions.length *
-        100)
-    ).toFixed(2);
-  }, [telemetryHistory]);
+      <main className="loading-screen">
+        <div className="loading-spinner" aria-hidden="true" />
+        <strong>Initializing PulseWatch...</strong>
+        <span>Verifying session and workspace access</span>
+      </main>
+    );
+  }
 
-  if (loading) {
+  if (!authenticated) {
     return (
-      <div className="loading-screen">
-        <div className="loading-spinner" />
-
-        <strong>
-          Loading PulseWatch...
-        </strong>
-
-        <span>
-          Connecting to monitoring control plane
-        </span>
-      </div>
+      <AuthScreen onSuccess={handleAuthSuccess} sessionNotice={sessionNotice} />
     );
   }
 
   return (
     <div className="app-shell">
-      <Sidebar
-        page={page}
-        setPage={setPage}
-        incidentCount={incidents.length}
-        workspace={workspace}
-        onLogout={logout}
-      />
-
-      <main className="main-content">
-        <header className="topbar">
-          <div>
-            <p className="breadcrumb">
-              {workspace?.name ??
-                "Workspace"}{" "}
-              / Monitoring
-            </p>
-
-            <h1>
-              {page === "overview" &&
-                "Monitoring overview"}
-
-              {page === "monitors" &&
-                "Monitors"}
-
-              {page === "incidents" &&
-                "Incidents"}
-
-              {page === "analytics" &&
-                "Analytics"}
-            </h1>
-          </div>
-
-          <div className="topbar-actions">
-            <span
-              className={`connection-pill ${
-                backendOnline
-                  ? "connected"
-                  : "offline"
-              }`}
-            >
-              <span className="status-dot" />
-
-              {backendOnline
-                ? "Connected"
-                : "Offline"}
+      <aside className="sidebar">
+        <div className="sidebar-top">
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M3 12h4l2.5-6 4 12 2.5-6h5"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
             </span>
-
-            <button
-              className="primary-button"
-              onClick={() =>
-                setModalOpen(true)
-              }
-              disabled={!workspace}
-            >
-              <span>+</span>
-              New monitor
-            </button>
+            <span>PulseWatch</span>
           </div>
+
+          {workspaces.length > 0 && (
+            <div className="workspace-box">
+              <label htmlFor="sidebar-workspace-select">Workspace</label>
+              {workspaces.length === 1 ? (
+                <div className="workspace-single-name">
+                  {currentWorkspace?.name ?? "Workspace"}
+                </div>
+              ) : (
+                <select
+                  id="sidebar-workspace-select"
+                  value={workspaceId ?? ""}
+                  onChange={(e) => handleSelectWorkspace(e.target.value)}
+                >
+                  {workspaces.map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+
+          <nav className="nav-list" aria-label="Primary">
+            {(
+              [
+                { id: "overview", label: "Overview" },
+                {
+                  id: "monitors",
+                  label: "Monitors",
+                  badge:
+                    analytics && analytics.total_monitors > monitors.length
+                      ? analytics.total_monitors
+                      : monitors.length,
+                },
+                {
+                  id: "incidents",
+                  label: "Incidents",
+                  badge: openIncidentCount > 0 ? openIncidentCount : undefined,
+                  badgeDanger: openIncidentCount > 0,
+                },
+                { id: "analytics", label: "Analytics" },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item ${activeTab === item.id ? "active" : ""}`}
+                aria-current={activeTab === item.id ? "page" : undefined}
+                onClick={() => setActiveTab(item.id)}
+              >
+                <span>{item.label}</span>
+                {"badge" in item && item.badge !== undefined && (
+                  <span
+                    className={`nav-badge ${"badgeDanger" in item && item.badgeDanger ? "danger" : ""}`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            ))}
+          </nav>
+        </div>
+
+        <div className="sidebar-footer">
+          <div
+            className={`connection-pill ${loadError ? "offline" : "connected"}`}
+            role="status"
+          >
+            <span className="badge-dot" aria-hidden="true" />
+            <span>{loadError ? "API Sync Issue" : "Backend Connected"}</span>
+          </div>
+
+          {user && (
+            <div className="user-email" title={user.email}>
+              {user.email}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="logout-button"
+            onClick={() => void handleSignOut()}
+          >
+            Sign out
+          </button>
+        </div>
+      </aside>
+
+      <div className="main-column">
+        {/* Mobile navigation & quick bar visible on <= 760px */}
+        <header className="mobile-header">
+          <div className="mobile-header-top">
+            <span className="brand-inline">PulseWatch</span>
+            <div className="mobile-header-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void syncWorkspaceData()}
+                disabled={refreshing}
+              >
+                {refreshing ? "Syncing..." : "Sync"}
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => setCreateOpen(true)}
+                disabled={!workspaceId}
+              >
+                + New
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void handleSignOut()}
+              >
+                Sign out
+              </button>
+            </div>
+          </div>
+
+          {workspaces.length > 1 && (
+            <div className="mobile-workspace">
+              <label htmlFor="mobile-workspace-select">Workspace:</label>
+              <select
+                id="mobile-workspace-select"
+                value={workspaceId ?? ""}
+                onChange={(e) => handleSelectWorkspace(e.target.value)}
+              >
+                {workspaces.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <nav className="mobile-nav" aria-label="Mobile sections">
+            {(["overview", "monitors", "incidents", "analytics"] as const).map(
+              (tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  className={`mobile-nav-tab ${activeTab === tab ? "active" : ""}`}
+                  aria-current={activeTab === tab ? "page" : undefined}
+                  onClick={() => setActiveTab(tab)}
+                >
+                  {tab.charAt(0).toUpperCase() + tab.slice(1)}
+                </button>
+              ),
+            )}
+          </nav>
         </header>
 
-        <section className="system-banner">
-          <div className="banner-left">
-            <span
-              className={`large-status-dot ${
-                backendOnline
-                  ? "healthy-dot"
-                  : "danger-dot"
-              }`}
-            />
-
+        <main className="main-content">
+          <header className="topbar">
             <div>
-              <strong>
-                {backendOnline
-                  ? "Monitoring system operational"
-                  : "Backend connection unavailable"}
-              </strong>
-
-              <span>
-                {backendOnline
-                  ? "FastAPI control plane is connected."
-                  : "Start the FastAPI backend to reconnect."}
-              </span>
-            </div>
-          </div>
-        </section>
-
-        {page === "overview" && (
-          <Overview
-            monitors={monitors}
-            activeCount={
-              activeMonitors.length
-            }
-            operationalCount={
-              operational.length
-            }
-            incidentCount={
-              incidents.length
-            }
-            uptime={uptime}
-            averageResponse={
-              averageResponse
-            }
-            telemetryHistory={
-              telemetryHistory
-            }
-            setPage={setPage}
-            pauseMonitor={
-              pauseMonitor
-            }
-            deleteMonitor={
-              deleteMonitor
-            }
-            editMonitor={
-              editMonitor
-            }
-          />
-        )}
-
-        {page === "monitors" && (
-          <MonitorsPage
-            monitors={monitors}
-            pauseMonitor={
-              pauseMonitor
-            }
-            deleteMonitor={
-              deleteMonitor
-            }
-            editMonitor={
-              editMonitor
-            }
-            onCreate={() =>
-              setModalOpen(true)
-            }
-          />
-        )}
-
-        {page === "incidents" && (
-          <IncidentsPage
-            monitors={monitors}
-          />
-        )}
-
-        {page === "analytics" && (
-          <AnalyticsPage
-            uptime={uptime}
-            averageResponse={
-              averageResponse
-            }
-            monitors={monitors}
-            telemetryHistory={
-              telemetryHistory
-            }
-          />
-        )}
-
-        <footer>
-          <span>
-            PulseWatch API Monitoring
-          </span>
-
-          <span className="backend-indicator">
-            <span
-              className={`status-dot ${
-                backendOnline
-                  ? "online"
-                  : "danger"
-              }`}
-            />
-
-            Backend{" "}
-            {backendOnline
-              ? "connected"
-              : "offline"}
-          </span>
-        </footer>
-      </main>
-
-      {modalOpen && (
-        <CreateMonitorModal
-          onClose={() =>
-            setModalOpen(false)
-          }
-          onCreate={createMonitor}
-        />
-      )}
-
-      {authOpen && !token && (
-        <AuthModal
-          onAuthenticated={(
-            accessToken
-          ) => {
-            localStorage.setItem(
-              "pulsewatch_token",
-              accessToken
-            );
-
-            setToken(accessToken);
-            setAuthOpen(false);
-          }}
-        />
-      )}
-    </div>
-  );
-}
-
-/* =========================================================
-   AUTH
-   ========================================================= */
-
-function AuthModal({
-  onAuthenticated,
-}: {
-  onAuthenticated: (
-    token: string
-  ) => void;
-}) {
-  const [mode, setMode] =
-    useState<AuthMode>(
-      "register"
-    );
-
-  const [email, setEmail] =
-    useState("");
-
-  const [password, setPassword] =
-    useState("");
-
-  const [
-    workspaceName,
-    setWorkspaceName,
-  ] = useState(
-    "Personal Workspace"
-  );
-
-  const [loading, setLoading] =
-    useState(false);
-
-  const [error, setError] =
-    useState("");
-
-  async function submit(
-    event: FormEvent
-  ) {
-    event.preventDefault();
-
-    setLoading(true);
-    setError("");
-
-    try {
-      const endpoint =
-        mode === "register"
-          ? "/auth/register"
-          : "/auth/login";
-
-      const body =
-        mode === "register"
-          ? {
-              email,
-              password,
-              workspace_name:
-                workspaceName,
-            }
-          : {
-              email,
-              password,
-            };
-
-      const response =
-        await fetch(
-          `${API_V1_URL}${endpoint}`,
-          {
-            method: "POST",
-
-            headers: {
-              "Content-Type":
-                "application/json",
-            },
-
-            body: JSON.stringify(
-              body
-            ),
-          }
-        );
-
-      const data =
-        await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail ??
-            "Authentication failed."
-        );
-      }
-
-      onAuthenticated(
-        data.access_token
-      );
-    } catch (caught) {
-      setError(
-        caught instanceof Error
-          ? caught.message
-          : "Authentication failed."
-      );
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  return (
-    <div className="modal-overlay">
-      <div className="auth-modal">
-        <div className="auth-brand">
-          <span className="brand-mark">
-            P
-          </span>
-
-          PulseWatch
-        </div>
-
-        <div className="auth-header">
-          <p className="modal-eyebrow">
-            API OBSERVABILITY
-          </p>
-
-          <h2>
-            {mode === "register"
-              ? "Create your workspace"
-              : "Welcome back"}
-          </h2>
-
-          <p>
-            {mode === "register"
-              ? "Start monitoring your APIs in minutes."
-              : "Sign in to your monitoring workspace."}
-          </p>
-        </div>
-
-        <form onSubmit={submit}>
-          {mode === "register" && (
-            <label>
-              Workspace name
-
-              <input
-                value={
-                  workspaceName
-                }
-                onChange={(
-                  event
-                ) =>
-                  setWorkspaceName(
-                    event.target
-                      .value
-                  )
-                }
-                placeholder="Personal Workspace"
-                required
-              />
-            </label>
-          )}
-
-          <label>
-            Email
-
-            <input
-              type="email"
-              value={email}
-              onChange={(event) =>
-                setEmail(
-                  event.target
-                    .value
-                )
-              }
-              placeholder="you@example.com"
-              required
-            />
-          </label>
-
-          <label>
-            Password
-
-            <input
-              type="password"
-              value={password}
-              onChange={(event) =>
-                setPassword(
-                  event.target
-                    .value
-                )
-              }
-              placeholder={
-                mode ===
-                "register"
-                  ? "Minimum 12 characters"
-                  : "Your password"
-              }
-              required
-            />
-          </label>
-
-          {error && (
-            <div className="auth-error">
-              {error}
-            </div>
-          )}
-
-          <button
-            className="primary-button auth-submit"
-            disabled={loading}
-          >
-            {loading
-              ? "Connecting..."
-              : mode ===
-                  "register"
-                ? "Create workspace"
-                : "Sign in"}
-          </button>
-        </form>
-
-        <button
-          className="auth-switch"
-          onClick={() => {
-            setMode(
-              mode ===
-                "register"
-                ? "login"
-                : "register"
-            );
-
-            setError("");
-          }}
-        >
-          {mode === "register"
-            ? "Already have an account? Sign in"
-            : "Need an account? Create one"}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-/* =========================================================
-   SIDEBAR
-   ========================================================= */
-
-function Sidebar({
-  page,
-  setPage,
-  incidentCount,
-  workspace,
-  onLogout,
-}: {
-  page: string;
-
-  setPage: (
-    page:
-      | "overview"
-      | "monitors"
-      | "incidents"
-      | "analytics"
-  ) => void;
-
-  incidentCount: number;
-
-  workspace:
-    | Workspace
-    | null;
-
-  onLogout: () => void;
-}) {
-  return (
-    <aside className="sidebar">
-      <div>
-        <div className="brand">
-          <span className="brand-mark">
-            P
-          </span>
-
-          PulseWatch
-        </div>
-
-        <div className="workspace-selector">
-          <div className="workspace-avatar">
-            {(workspace?.name ??
-              "P")
-              .charAt(0)
-              .toUpperCase()}
-          </div>
-
-          <div>
-            <strong>
-              {workspace?.name ??
-                "Workspace"}
-            </strong>
-
-            <span>
-              Monitoring workspace
-            </span>
-          </div>
-
-          <span className="chevron">
-            ⌄
-          </span>
-        </div>
-
-        <nav>
-          <p className="nav-label">
-            MONITORING
-          </p>
-
-          <NavItem
-            active={
-              page === "overview"
-            }
-            label="Overview"
-            icon="◉"
-            onClick={() =>
-              setPage("overview")
-            }
-          />
-
-          <NavItem
-            active={
-              page === "monitors"
-            }
-            label="Monitors"
-            icon="◌"
-            onClick={() =>
-              setPage("monitors")
-            }
-          />
-
-          <NavItem
-            active={
-              page === "incidents"
-            }
-            label="Incidents"
-            icon="△"
-            count={
-              incidentCount
-            }
-            onClick={() =>
-              setPage("incidents")
-            }
-          />
-
-          <NavItem
-            active={
-              page === "analytics"
-            }
-            label="Analytics"
-            icon="▥"
-            onClick={() =>
-              setPage("analytics")
-            }
-          />
-        </nav>
-      </div>
-
-      <div className="sidebar-bottom">
-        <div className="system-status">
-          <span className="status-dot online" />
-
-          <div>
-            <strong>
-              Monitoring system
-            </strong>
-
-            <span>
-              Operational
-            </span>
-          </div>
-        </div>
-
-        <button
-          className="logout-button"
-          onClick={onLogout}
-        >
-          Sign out
-        </button>
-      </div>
-    </aside>
-  );
-}
-
-function NavItem({
-  active,
-  label,
-  icon,
-  count,
-  onClick,
-}: {
-  active?: boolean;
-  label: string;
-  icon: string;
-  count?: number;
-  onClick?: () => void;
-}) {
-  return (
-    <button
-      className={`nav-item ${
-        active ? "active" : ""
-      }`}
-      onClick={onClick}
-    >
-      <span>{icon}</span>
-
-      {label}
-
-      {count !== undefined &&
-        count > 0 && (
-          <span className="nav-count">
-            {count}
-          </span>
-        )}
-    </button>
-  );
-}
-
-/* =========================================================
-   OVERVIEW
-   ========================================================= */
-
-function Overview({
-  monitors,
-  activeCount,
-  operationalCount,
-  incidentCount,
-  uptime,
-  averageResponse,
-  telemetryHistory,
-  setPage,
-  pauseMonitor,
-  deleteMonitor,
-  editMonitor,
-}: {
-  monitors: Monitor[];
-
-  activeCount: number;
-  operationalCount: number;
-  incidentCount: number;
-
-  uptime: string;
-  averageResponse: number;
-
-  telemetryHistory:
-    Record<
-      string,
-      TelemetryPoint[]
-    >;
-
-  setPage: (
-    page:
-      | "overview"
-      | "monitors"
-      | "incidents"
-      | "analytics"
-  ) => void;
-
-  pauseMonitor: (
-    id: string
-  ) => void;
-
-  deleteMonitor: (
-    id: string
-  ) => void;
-
-  editMonitor: (
-    id: string,
-    data: MonitorEditData
-  ) => void;
-}) {
-  return (
-    <>
-      <section className="metric-grid">
-        <Metric
-          title="Active monitors"
-          value={String(
-            activeCount
-          )}
-          description={`${operationalCount} operational · ${
-            monitors.length -
-            activeCount
-          } paused`}
-          icon="◉"
-        />
-
-        <Metric
-          title="Observed uptime"
-          value={
-            uptime === "—"
-              ? "—"
-              : `${uptime}%`
-          }
-          description="Observed from collected executions"
-          icon="↗"
-          positive
-        />
-
-        <Metric
-          title="Open incidents"
-          value={String(
-            incidentCount
-          )}
-          description={
-            incidentCount
-              ? "Requires attention"
-              : "Everything looks good"
-          }
-          icon="△"
-          warning={
-            incidentCount > 0
-          }
-        />
-
-        <Metric
-          title="Avg. response time"
-          value={
-            averageResponse
-              ? `${averageResponse} ms`
-              : "—"
-          }
-          description="Execution data appears after checks run"
-          icon="◌"
-        />
-      </section>
-
-      <section className="content-grid">
-        <div className="panel large-panel">
-          <div className="panel-header">
-            <div>
-              <h2>
-                API performance
-              </h2>
-
-              <p>
-                Response-time telemetry
-                from monitor executions.
+              <h1>
+                {activeTab === "overview"
+                  ? "Workspace Overview"
+                  : activeTab === "monitors"
+                    ? "Endpoint Monitors"
+                    : activeTab === "incidents"
+                      ? "Incident Timeline"
+                      : "Workspace Analytics"}
+              </h1>
+              <p className="topbar-subtitle">
+                {currentWorkspace
+                  ? `${currentWorkspace.name} · 8-state health & adaptive telemetry`
+                  : "API monitoring & reliability intelligence"}
               </p>
             </div>
 
-            <select
-              className="range-select"
-              defaultValue="24h"
-            >
-              <option value="24h">
-                Last 24 hours
-              </option>
-
-              <option value="7d">
-                Last 7 days
-              </option>
-
-              <option value="30d">
-                Last 30 days
-              </option>
-            </select>
-          </div>
-
-          <PerformanceChart
-            history={
-              telemetryHistory
-            }
-          />
-        </div>
-
-        <div className="panel incident-panel">
-          <div className="panel-header">
-            <div>
-              <h2>
-                Active incidents
-              </h2>
-
-              <p>
-                Current monitor failures.
-              </p>
-            </div>
-
-            <span className="count-badge">
-              {incidentCount}
-            </span>
-          </div>
-
-          {incidentCount === 0 ? (
-            <div className="empty-state">
-              <div className="empty-icon">
-                ✓
-              </div>
-
-              <strong>
-                No active incidents
-              </strong>
-
-              <span>
-                All configured monitors are
-                currently healthy.
-              </span>
-            </div>
-          ) : (
-            monitors
-              .filter(
-                (monitor) =>
-                  monitor.status ===
-                  "Down"
-              )
-              .map(
-                (monitor) => (
-                  <div
-                    className="incident-card"
-                    key={
-                      monitor.id
-                    }
-                  >
-                    <div className="incident-icon">
-                      !
-                    </div>
-
-                    <div className="incident-content">
-                      <strong>
-                        {
-                          monitor.name
-                        }
-                      </strong>
-
-                      <span>
-                        Endpoint unavailable
-                      </span>
-
-                      <div className="incident-meta">
-                        Started{" "}
-                        {
-                          monitor.lastCheck
-                        }
-                      </div>
-                    </div>
-                  </div>
-                )
-              )
-          )}
-
-          <button
-            className="text-button"
-            onClick={() =>
-              setPage(
-                "incidents"
-              )
-            }
-          >
-            View all incidents →
-          </button>
-        </div>
-      </section>
-
-      <MonitorTable
-        monitors={monitors}
-        pauseMonitor={
-          pauseMonitor
-        }
-        deleteMonitor={
-          deleteMonitor
-        }
-        editMonitor={
-          editMonitor
-        }
-        compact
-        onViewAll={() =>
-          setPage("monitors")
-        }
-      />
-    </>
-  );
-}
-
-/* =========================================================
-   MONITORS
-   ========================================================= */
-
-function MonitorsPage({
-  monitors,
-  pauseMonitor,
-  deleteMonitor,
-  editMonitor,
-  onCreate,
-}: {
-  monitors: Monitor[];
-
-  pauseMonitor: (
-    id: string
-  ) => void;
-
-  deleteMonitor: (
-    id: string
-  ) => void;
-
-  editMonitor: (
-    id: string,
-    data: MonitorEditData
-  ) => void;
-
-  onCreate: () => void;
-}) {
-  return (
-    <section className="panel monitors-panel">
-      <div className="panel-header">
-        <div>
-          <h2>
-            All monitors
-          </h2>
-
-          <p>
-            API endpoints configured
-            in your workspace.
-          </p>
-        </div>
-
-        <button
-          className="secondary-button"
-          onClick={onCreate}
-        >
-          + Add monitor
-        </button>
-      </div>
-
-      <MonitorTable
-        monitors={monitors}
-        pauseMonitor={
-          pauseMonitor
-        }
-        deleteMonitor={
-          deleteMonitor
-        }
-        editMonitor={
-          editMonitor
-        }
-      />
-    </section>
-  );
-}
-
-function MonitorTable({
-  monitors,
-  pauseMonitor,
-  deleteMonitor,
-  editMonitor,
-  compact = false,
-  onViewAll,
-}: {
-  monitors: Monitor[];
-
-  pauseMonitor: (
-    id: string
-  ) => void;
-
-  deleteMonitor: (
-    id: string
-  ) => void;
-
-  editMonitor: (
-    id: string,
-    data: MonitorEditData
-  ) => void;
-
-  compact?: boolean;
-
-  onViewAll?: () => void;
-}) {
-  const visible = compact
-    ? monitors.slice(0, 5)
-    : monitors;
-
-  return (
-    <div className="monitor-table">
-      {compact && (
-        <div className="monitor-table-header">
-          <div>
-            <h2>
-              Monitors
-            </h2>
-
-            <p>
-              Endpoint configuration
-              and status.
-            </p>
-          </div>
-
-          {onViewAll && (
-            <button
-              className="secondary-button"
-              onClick={
-                onViewAll
-              }
-            >
-              View all
-            </button>
-          )}
-        </div>
-      )}
-
-      {!compact && (
-        <div className="monitor-column-header">
-          <span>
-            MONITOR
-          </span>
-
-          <span>
-            STATUS
-          </span>
-
-          <span>
-            INTERVAL
-          </span>
-
-          <span>
-            RESPONSE
-          </span>
-
-          <span>
-            NEXT CHECK
-          </span>
-
-          <span>
-            ACTIONS
-          </span>
-        </div>
-      )}
-
-      {visible.length === 0 ? (
-        <div className="large-empty">
-          <div className="empty-icon">
-            +
-          </div>
-
-          <h3>
-            No monitors yet
-          </h3>
-
-          <p>
-            Add your first API endpoint
-            to start collecting uptime
-            and response-time data.
-          </p>
-        </div>
-      ) : (
-        <div className="monitor-list">
-          {visible.map(
-            (monitor) => (
-              <article
-                className="monitor-row"
-                key={
-                  monitor.id
-                }
+            <div className="topbar-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void syncWorkspaceData()}
+                disabled={refreshing || !workspaceId}
               >
-                <div className="monitor-main">
-                  <div className="monitor-title-row">
-                    <span
-                      className={`status-dot ${
-                        monitor.status ===
-                        "Operational"
-                          ? "status-up"
-                          : monitor.status ===
-                              "Down"
-                            ? "status-down"
-                            : "status-unknown"
-                      }`}
-                    />
-
-                    <h3>
-                      {
-                        monitor.name
-                      }
-                    </h3>
-
-                    <StatusBadge
-                      status={
-                        monitor.status
-                      }
-                    />
-                  </div>
-
-                  <p className="monitor-url">
-                    {
-                      monitor.method
-                    }{" "}
-                    {
-                      monitor.url
-                    }
-                  </p>
-                </div>
-
-                <div className="monitor-info">
-                  <span>
-                    Status
-                  </span>
-
-                  <StatusBadge
-                    status={
-                      monitor.status
-                    }
-                  />
-                </div>
-
-                <div className="monitor-info">
-                  <span>
-                    Interval
-                  </span>
-
-                  <strong>
-                    {Math.round(
-                      monitor.interval_seconds /
-                        60
-                    )}{" "}
-                    min
-                  </strong>
-                </div>
-
-                <div className="monitor-info monitor-response">
-                  <span>
-                    Response
-                  </span>
-
-                  <strong
-                    className={
-                      monitor.responseTime ===
-                      null
-                        ? ""
-                        : monitor.responseTime <
-                            500
-                          ? "response-fast"
-                          : monitor.responseTime <
-                              1000
-                            ? "response-medium"
-                            : "response-slow"
-                    }
-                  >
-                    {monitor.responseTime !==
-                    null
-                      ? `${Math.round(
-                          monitor.responseTime
-                        )} ms`
-                      : "—"}
-                  </strong>
-                </div>
-
-                <div className="monitor-info">
-                  <span>
-                    Next check
-                  </span>
-
-                  <strong>
-                    {monitor.next_check_at
-                      ? new Date(
-                          monitor.next_check_at
-                        ).toLocaleTimeString(
-                          [],
-                          {
-                            hour: "2-digit",
-                            minute:
-                              "2-digit",
-                          }
-                        )
-                      : "—"}
-                  </strong>
-                </div>
-
-                <div className="monitor-actions">
-                  <button
-                    className="secondary-button"
-                    onClick={() => {
-                      const name =
-                        window.prompt(
-                          "Monitor name:",
-                          monitor.name
-                        );
-
-                      if (
-                        name ===
-                        null
-                      )
-                        return;
-
-                      const url =
-                        window.prompt(
-                          "Monitor URL:",
-                          monitor.url
-                        );
-
-                      if (
-                        url ===
-                        null
-                      )
-                        return;
-
-                      const interval =
-                        window.prompt(
-                          "Interval in seconds:",
-                          String(
-                            monitor.interval_seconds
-                          )
-                        );
-
-                      if (
-                        interval ===
-                        null
-                      )
-                        return;
-
-                      const timeout =
-                        window.prompt(
-                          "Timeout in seconds:",
-                          String(
-                            monitor.timeout_seconds
-                          )
-                        );
-
-                      if (
-                        timeout ===
-                        null
-                      )
-                        return;
-
-                      const expectedStatus =
-                        window.prompt(
-                          "Expected status code:",
-                          String(
-                            monitor.expected_status_code
-                          )
-                        );
-
-                      if (
-                        expectedStatus ===
-                        null
-                      )
-                        return;
-
-                      editMonitor(
-                        monitor.id,
-                        {
-                          name:
-                            name.trim(),
-                          url:
-                            url.trim(),
-                          method:
-                            monitor.method,
-                          interval_seconds:
-                            Number(
-                              interval
-                            ),
-                          timeout_seconds:
-                            Number(
-                              timeout
-                            ),
-                          expected_status_code:
-                            Number(
-                              expectedStatus
-                            ),
-                        }
-                      );
-                    }}
-                  >
-                    Edit
-                  </button>
-
-                  {monitor.is_active ? (
-                    <button
-                      className="secondary-button"
-                      onClick={() =>
-                        pauseMonitor(
-                          monitor.id
-                        )
-                      }
-                    >
-                      Pause
-                    </button>
-                  ) : (
-                    <span className="monitor-paused">
-                      Paused
-                    </span>
-                  )}
-
-                  <button
-                    className="danger-button"
-                    onClick={() => {
-                      const confirmed =
-                        window.confirm(
-                          `Delete "${monitor.name}"? This cannot be undone.`
-                        );
-
-                      if (
-                        confirmed
-                      ) {
-                        deleteMonitor(
-                          monitor.id
-                        );
-                      }
-                    }}
-                  >
-                    Delete
-                  </button>
-                </div>
-              </article>
-            )
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* =========================================================
-   INCIDENTS
-   ========================================================= */
-
-function IncidentsPage({
-  monitors,
-}: {
-  monitors: Monitor[];
-}) {
-  const incidents =
-    monitors.filter(
-      (monitor) =>
-        monitor.status ===
-        "Down"
-    );
-
-  return (
-    <section className="panel page-panel">
-      <div className="panel-header">
-        <div>
-          <h2>
-            Incident management
-          </h2>
-
-          <p>
-            Current monitor failures and
-            service incidents.
-          </p>
-        </div>
-
-        <span className="count-badge">
-          {incidents.length}
-        </span>
-      </div>
-
-      {incidents.length ===
-      0 ? (
-        <div className="large-empty">
-          <div className="empty-icon">
-            ✓
-          </div>
-
-          <h3>
-            No active incidents
-          </h3>
-
-          <p>
-            No monitor failures are
-            currently reported.
-          </p>
-        </div>
-      ) : (
-        <div className="incident-list">
-          {incidents.map(
-            (monitor) => (
-              <div
-                className="full-incident"
-                key={
-                  monitor.id
-                }
+                {refreshing ? "Refreshing..." : "Refresh"}
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => setCreateOpen(true)}
+                disabled={!workspaceId}
               >
-                <div className="incident-icon">
-                  !
-                </div>
+                + Create Monitor
+              </button>
+            </div>
+          </header>
 
-                <div>
-                  <strong>
-                    {
-                      monitor.name
-                    }
-                  </strong>
+          {loadError && activeTab !== "monitors" && activeTab !== "incidents" && (
+            <div className="inline-banner danger dismissible-banner" role="alert">
+              <span>{loadError}</span>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void syncWorkspaceData()}
+              >
+                Retry sync
+              </button>
+            </div>
+          )}
 
-                  <p>
-                    {
-                      monitor.url
-                    }
-                  </p>
-
-                  <span>
-                    Service unavailable ·{" "}
-                    {
-                      monitor.lastCheck
-                    }
-                  </span>
-                </div>
-
-                <span className="status-badge down">
-                  Open
+          {!workspaceId ? (
+            <section className="panel">
+              <div className="empty-state">
+                <strong>No workspace found for this account</strong>
+                <span>
+                  Register a new account with a workspace name or create a
+                  workspace via the API.
                 </span>
               </div>
-            )
-          )}
-        </div>
-      )}
-    </section>
-  );
-}
-
-/* =========================================================
-   ANALYTICS
-   ========================================================= */
-
-function AnalyticsPage({
-  uptime,
-  averageResponse,
-  monitors,
-  telemetryHistory,
-}: {
-  uptime: string;
-  averageResponse: number;
-  monitors: Monitor[];
-  telemetryHistory:
-    Record<
-      string,
-      TelemetryPoint[]
-    >;
-}) {
-  const operational =
-    monitors.filter(
-      (monitor) =>
-        monitor.status ===
-        "Operational"
-    ).length;
-
-  return (
-    <>
-      <section className="metric-grid">
-        <Metric
-          title="30-day uptime"
-          value={
-            uptime === "—"
-              ? "—"
-              : `${uptime}%`
-          }
-          description="Based on recorded executions"
-          icon="↗"
-          positive
-        />
-
-        <Metric
-          title="Avg. latency"
-          value={
-            averageResponse
-              ? `${averageResponse} ms`
-              : "—"
-          }
-          description="Recorded monitor executions"
-          icon="◌"
-        />
-
-        <Metric
-          title="Total monitors"
-          value={String(
-            monitors.length
-          )}
-          description="Configured endpoints"
-          icon="◉"
-        />
-
-        <Metric
-          title="Availability"
-          value={
-            monitors.length
-              ? `${Math.round(
-                  (operational /
-                    monitors.length) *
-                    100
-                )}%`
-              : "—"
-          }
-          description="Current monitor state"
-          icon="✓"
-          positive
-        />
-      </section>
-
-      <section className="panel page-panel">
-        <div className="panel-header">
-          <div>
-            <h2>
-              Response time analytics
-            </h2>
-
-            <p>
-              Latency telemetry from
-              monitor executions.
-            </p>
-          </div>
-        </div>
-
-        <PerformanceChart
-          tall
-          history={
-            telemetryHistory
-          }
-        />
-      </section>
-    </>
-  );
-}
-
-/* =========================================================
-   COMPONENTS
-   ========================================================= */
-
-function Metric({
-  title,
-  value,
-  description,
-  icon,
-  positive,
-  warning,
-}: {
-  title: string;
-  value: string;
-  description: string;
-  icon: string;
-  positive?: boolean;
-  warning?: boolean;
-}) {
-  return (
-    <article className="metric-card">
-      <div className="metric-top">
-        <span>
-          {title}
-        </span>
-
-        <span
-          className={`metric-icon ${
-            warning
-              ? "warning"
-              : ""
-          }`}
-        >
-          {icon}
-        </span>
-      </div>
-
-      <strong>
-        {value}
-      </strong>
-
-      <p
-        className={
-          positive
-            ? "positive"
-            : warning
-              ? "warning-text"
-              : ""
-        }
-      >
-        {description}
-      </p>
-    </article>
-  );
-}
-
-function StatusBadge({
-  status,
-}: {
-  status: Status;
-}) {
-  const className =
-    status === "Operational"
-      ? "status-badge operational"
-      : status === "Down"
-        ? "status-badge down"
-        : "status-badge paused";
-
-  return (
-    <span className={className}>
-      <span className="status-dot" />
-
-      {status}
-    </span>
-  );
-}
-
-function PerformanceChart({
-  tall,
-  history,
-}: {
-  tall?: boolean;
-
-  history:
-    Record<
-      string,
-      TelemetryPoint[]
-    >;
-}) {
-  const points =
-    Object.values(history)
-      .flat()
-      .sort(
-        (a, b) =>
-          new Date(
-            a.timestamp
-          ).getTime() -
-          new Date(
-            b.timestamp
-          ).getTime()
-      );
-
-  const values =
-    points.map(
-      (point) =>
-        point.responseTime
-    );
-
-  const maxResponse =
-    Math.max(
-      400,
-      ...values,
-      1
-    );
-
-  const chartWidth = 800;
-  const chartHeight = 220;
-
-  const path =
-    values.length > 1
-      ? values
-          .map(
-            (
-              value,
-              index
-            ) => {
-              const x =
-                (index /
-                  Math.max(
-                    values.length -
-                      1,
-                    1
-                  )) *
-                chartWidth;
-
-              const y =
-                chartHeight -
-                (value /
-                  maxResponse) *
-                  chartHeight;
-
-              return `${
-                index === 0
-                  ? "M"
-                  : "L"
-              }${x},${y}`;
-            }
-          )
-          .join(" ")
-      : "";
-
-  const latest =
-    values.length > 0
-      ? values[
-          values.length -
-            1
-        ]
-      : null;
-
-  return (
-    <div
-      className={`chart ${
-        tall
-          ? "chart-tall"
-          : ""
-      }`}
-    >
-      <div className="chart-y">
-        <span>
-          {Math.round(
-            maxResponse
-          )}
-          ms
-        </span>
-
-        <span>
-          {Math.round(
-            maxResponse *
-              0.75
-          )}
-          ms
-        </span>
-
-        <span>
-          {Math.round(
-            maxResponse *
-              0.5
-          )}
-          ms
-        </span>
-
-        <span>
-          {Math.round(
-            maxResponse *
-              0.25
-          )}
-          ms
-        </span>
-
-        <span>
-          0ms
-        </span>
-      </div>
-
-      <div className="chart-area">
-        <div className="grid-line" />
-        <div className="grid-line" />
-        <div className="grid-line" />
-        <div className="grid-line" />
-        <div className="grid-line" />
-
-        {path ? (
-          <svg
-            className="chart-line"
-            viewBox={`0 0 ${chartWidth} ${chartHeight}`}
-            preserveAspectRatio="none"
-          >
-            <path
-              d={path}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="3"
+            </section>
+          ) : activeTab === "overview" ? (
+            <OverviewView
+              monitors={monitors}
+              incidents={incidents}
+              latestExecutions={latestExecutions}
+              analytics={analytics}
+              loading={loading}
+              lastSyncedAt={lastSyncedAt}
+              onOpenCreate={() => setCreateOpen(true)}
+              onOpenMonitor={(m) => setDetailsMonitorId(m.id)}
+              onNavigateMonitors={() => setActiveTab("monitors")}
+              onNavigateIncidents={() => setActiveTab("incidents")}
             />
-          </svg>
-        ) : (
-          <div className="chart-empty">
-            Waiting for execution telemetry...
-          </div>
-        )}
-
-        <div className="chart-x">
-          <span>
-            {points.length
-              ? new Date(
-                  points[0]
-                    .timestamp
-                ).toLocaleTimeString(
-                  [],
-                  {
-                    hour: "2-digit",
-                    minute:
-                      "2-digit",
-                  }
-                )
-              : "Start"}
-          </span>
-
-          <span>
-            {points.length >
-            2
-              ? new Date(
-                  points[
-                    Math.floor(
-                      points.length /
-                        2
-                    )
-                  ].timestamp
-                ).toLocaleTimeString(
-                  [],
-                  {
-                    hour: "2-digit",
-                    minute:
-                      "2-digit",
-                  }
-                )
-              : ""}
-          </span>
-
-          <span>
-            Now
-          </span>
-        </div>
+          ) : activeTab === "monitors" ? (
+            <MonitorsView
+              monitors={monitors}
+              totalMonitorsCount={analytics?.total_monitors ?? null}
+              latestExecutions={latestExecutions}
+              loading={loading}
+              error={loadError}
+              lifecycleBusyId={lifecycleBusyId}
+              actionError={actionError}
+              onDismissActionError={() => setActionError(null)}
+              onRetry={() => void syncWorkspaceData()}
+              onOpenCreate={() => setCreateOpen(true)}
+              onOpenDetails={(m) => setDetailsMonitorId(m.id)}
+              onOpenEdit={(m) => setEditingMonitor(m)}
+              onTogglePause={(m) => void handleTogglePause(m)}
+              onRequestDelete={(m) => setDeletingMonitor(m)}
+            />
+          ) : activeTab === "incidents" ? (
+            <IncidentsView
+              incidents={incidents}
+              monitors={monitors}
+              loading={loading}
+              error={loadError}
+              onRetry={() => void syncWorkspaceData()}
+              onOpenMonitor={(m) => setDetailsMonitorId(m.id)}
+            />
+          ) : (
+            <AnalyticsView
+              monitors={monitors}
+              analytics={analytics}
+              latestExecutions={latestExecutions}
+              onOpenMonitor={(m) => setDetailsMonitorId(m.id)}
+            />
+          )}
+        </main>
       </div>
 
-      {latest !== null && (
-        <div className="chart-latest">
-          Latest:{" "}
-          {latest} ms
-        </div>
-      )}
-    </div>
-  );
-}
+      <MonitorFormModal
+        open={createOpen}
+        mode="create"
+        onClose={() => setCreateOpen(false)}
+        onSubmit={handleCreateMonitor}
+      />
 
-/* =========================================================
-   CREATE MONITOR
-   ========================================================= */
+      <MonitorFormModal
+        open={editingMonitor !== null}
+        mode="edit"
+        initialMonitor={editingMonitor}
+        onClose={() => setEditingMonitor(null)}
+        onSubmit={handleEditMonitor}
+      />
 
-function CreateMonitorModal({
-  onClose,
-  onCreate,
-}: {
-  onClose: () => void;
+      <DeleteMonitorModal
+        monitor={deletingMonitor}
+        onClose={() => setDeletingMonitor(null)}
+        onConfirm={handleDeleteMonitor}
+      />
 
-  onCreate: (
-    data: {
-      name: string;
-      url: string;
-      interval: number;
-      method: "GET" | "HEAD";
-      timeout: number;
-      expectedStatus: number;
-    }
-  ) => void;
-}) {
-  const [name, setName] =
-    useState("");
-
-  const [url, setUrl] =
-    useState("");
-
-  const [interval, setInterval] =
-    useState("5");
-
-  const [method, setMethod] =
-    useState<
-      "GET" | "HEAD"
-    >("GET");
-
-  const [timeout, setTimeout] =
-    useState("10");
-
-  const [
-    expectedStatus,
-    setExpectedStatus,
-  ] = useState("200");
-
-  function submit(
-    event: FormEvent
-  ) {
-    event.preventDefault();
-
-    if (
-      !name.trim() ||
-      !url.trim()
-    ) {
-      return;
-    }
-
-    onCreate({
-      name: name.trim(),
-      url: url.trim(),
-      interval:
-        Number(interval),
-      method,
-      timeout:
-        Number(timeout),
-      expectedStatus:
-        Number(
-          expectedStatus
-        ),
-    });
-  }
-
-  return (
-    <div
-      className="modal-overlay"
-      onMouseDown={onClose}
-    >
-      <div
-        className="modal"
-        onMouseDown={(
-          event
-        ) =>
-          event.stopPropagation()
-        }
-      >
-        <div className="modal-header">
-          <div>
-            <p className="modal-eyebrow">
-              MONITOR CONFIGURATION
-            </p>
-
-            <h2>
-              Create monitor
-            </h2>
-
-            <p>
-              Add an endpoint to your
-              monitoring workspace.
-            </p>
-          </div>
-
-          <button
-            className="close-button"
-            onClick={
-              onClose
-            }
-          >
-            ×
-          </button>
-        </div>
-
-        <form
-          onSubmit={
-            submit
-          }
-        >
-          <label>
-            Monitor name
-
-            <input
-              value={name}
-              onChange={(
-                event
-              ) =>
-                setName(
-                  event.target
-                    .value
-                )
-              }
-              placeholder="Production API"
-              required
-            />
-          </label>
-
-          <label>
-            Endpoint URL
-
-            <input
-              type="url"
-              value={url}
-              onChange={(
-                event
-              ) =>
-                setUrl(
-                  event.target
-                    .value
-                )
-              }
-              placeholder="https://api.example.com/health"
-              required
-            />
-          </label>
-
-          <label>
-            HTTP method
-
-            <select
-              value={method}
-              onChange={(
-                event
-              ) =>
-                setMethod(
-                  event.target
-                    .value as
-                    | "GET"
-                    | "HEAD"
-                )
-              }
-            >
-              <option value="GET">
-                GET
-              </option>
-
-              <option value="HEAD">
-                HEAD
-              </option>
-            </select>
-          </label>
-
-          <label>
-            Check interval
-
-            <select
-              value={interval}
-              onChange={(
-                event
-              ) =>
-                setInterval(
-                  event.target
-                    .value
-                )
-              }
-            >
-              <option value="1">
-                Every 1 minute
-              </option>
-
-              <option value="5">
-                Every 5 minutes
-              </option>
-
-              <option value="10">
-                Every 10 minutes
-              </option>
-
-              <option value="30">
-                Every 30 minutes
-              </option>
-            </select>
-          </label>
-
-          <label>
-            Request timeout
-
-            <select
-              value={timeout}
-              onChange={(
-                event
-              ) =>
-                setTimeout(
-                  event.target
-                    .value
-                )
-              }
-            >
-              <option value="5">
-                5 seconds
-              </option>
-
-              <option value="10">
-                10 seconds
-              </option>
-
-              <option value="15">
-                15 seconds
-              </option>
-
-              <option value="30">
-                30 seconds
-              </option>
-
-              <option value="60">
-                60 seconds
-              </option>
-            </select>
-          </label>
-
-          <label>
-            Expected status code
-
-            <select
-              value={
-                expectedStatus
-              }
-              onChange={(
-                event
-              ) =>
-                setExpectedStatus(
-                  event.target
-                    .value
-                )
-              }
-            >
-              <option value="200">
-                200 — OK
-              </option>
-
-              <option value="201">
-                201 — Created
-              </option>
-
-              <option value="204">
-                204 — No Content
-              </option>
-
-              <option value="301">
-                301 — Moved Permanently
-              </option>
-
-              <option value="302">
-                302 — Found
-              </option>
-            </select>
-          </label>
-
-          <div className="security-note">
-            <span>
-              ✓
-            </span>
-
-            HTTP requests are
-            executed through the
-            monitoring engine.
-          </div>
-
-          <div className="modal-actions">
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={
-                onClose
-              }
-            >
-              Cancel
-            </button>
-
-            <button
-              type="submit"
-              className="primary-button"
-            >
-              Create monitor
-            </button>
-          </div>
-        </form>
-      </div>
+      <MonitorDetailsModal
+        monitor={activeDetailsMonitor}
+        authenticated={authenticated}
+        workspaceId={workspaceId}
+        workspaceIncidents={incidents}
+        lifecycleBusyId={lifecycleBusyId}
+        onClose={() => setDetailsMonitorId(null)}
+        onEdit={(m) => setEditingMonitor(m)}
+        onTogglePause={(m) => void handleTogglePause(m)}
+        onRequestDelete={(m) => setDeletingMonitor(m)}
+      />
     </div>
   );
 }

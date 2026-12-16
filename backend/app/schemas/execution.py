@@ -16,6 +16,8 @@ class ExecutionResponse(BaseModel):
     response_time_ms: int | None
     response_size_bytes: int | None
     failure_code: str | None
+    config_version: int = 1
+    lifecycle_version: int = 1
 
 
 class IncidentResponse(BaseModel):
@@ -28,6 +30,8 @@ class IncidentResponse(BaseModel):
     opened_at: datetime
     resolved_at: datetime | None
     failure_code: str | None
+    config_version: int = 1
+    resolution_reason: str | None = None
 
 
 class MonitorAnalyticsResponse(BaseModel):
@@ -36,3 +40,14 @@ class MonitorAnalyticsResponse(BaseModel):
     successful_executions: int
     uptime_percentage: float
     average_response_time_ms: float | None
+
+
+class WorkspaceAnalyticsResponse(BaseModel):
+    total_monitors: int
+    active_monitors: int
+    total_executions: int
+    successful_executions: int
+    failed_executions: int
+    uptime_percentage: float
+    average_response_time_ms: float | None
+    active_incidents: int
